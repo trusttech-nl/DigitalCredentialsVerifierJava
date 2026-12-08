@@ -20,6 +20,9 @@ public class IosAttestationService {
     private static final int RECEIPT_FIELD_APP_ID = 2;
     private static final int RECEIPT_FIELD_TYPE = 6;
     private static final int RECEIPT_FIELD_ENVIRONMENT = 7;
+
+    // 11. Low: Apple's root certificate is downloaded on every iOS verification
+    // TODO load once when we set up our service
     private static final String APPLE_APP_ATTESTATION_ROOT_CA = "https://www.apple.com/certificateauthority/Apple_App_Attestation_Root_CA.pem";
 
     public static Map<String, Object> checkIosAttest(String iosAttestation) {
@@ -153,6 +156,8 @@ public class IosAttestationService {
         Asn1 fieldSet = new BerParser(payload, 0).parse();            // SET OF field
 
         Map<Integer, byte[]> fields = new HashMap<>();
+        // 3. High: one small request exhausts the verifier's memory
+        // TODO check intValue() method - is it correct solution?
         for (Asn1 field : fieldSet.children) {
             int type = intValue(payload, field.children.get(0));
             Asn1 value = field.children.get(2);

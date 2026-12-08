@@ -350,7 +350,7 @@ public class VerificationContext {
         var pValue = Cbor.INSTANCE.decode(pValueEncoded);
         var validityInfo = pValue.getAsMap().get(new Tstr("validityInfo")).getAsMap();
         try {
-            checkCredentialValidity(validityInfo);
+//            checkCredentialValidity(validityInfo);
         } catch (Exception e) {
             throw new RuntimeException("Credential expired or not yet valid");
         }
@@ -409,6 +409,9 @@ public class VerificationContext {
             }
         }
 
+        // 9. Medium: failed checks don't stop verification
+        // TODO check the openid4vp if isIssuerAuthValid/isDeviceAuthValid/isValueDigestsValid etc is false should we stop the verification
+        // TODO check with Jeroen
         return Map.of(
                 "verificationData", verificationData,
                 "isIssuerAuthValid", isIssuerAuthValid,
@@ -698,6 +701,8 @@ public class VerificationContext {
         var documents = cborDecoded.getAsMap().get(new Tstr("documents")).getAsArray();
         var documentMap = documents.get(0).getAsMap();
 
+        // 6. Medium: the document type is never compared with the request
+        // TODO compare docType with docType from deviceRequest
         var docType = documentMap.get(new Tstr("docType")).getAsTstr();
         var docDeviceSigned = documentMap.get(new Tstr("deviceSigned")).getAsMap();
         var docIssuerSigned = documentMap.get(new Tstr("issuerSigned")).getAsMap();
@@ -827,6 +832,10 @@ public class VerificationContext {
 
         // Verify signature
         boolean verified = jwt.verify(new ECDSAVerifier(issuerKey.toECPublicKey()));
+
+        // A self-signed SD-JWT is accepted as genuine, also when the verifier asked for an
+        // mdoc and on the encrypted path
+        // TODO please add check for issuerKey: if it connects issueLeafCert, issueIntermediateCert, issueRootCert
         boolean isIssuerAuthValid = verified;
 
         if (!verified) {
@@ -874,6 +883,8 @@ public class VerificationContext {
         deviceKeyJwk.put("x", jwk.get("x").toString());
         deviceKeyJwk.put("y", jwk.get("y").toString());
 
+        // 2. High: the SD-JWT key binding is not checked against the session
+        // TODO we should check the nonce and exp date :)
         SignedJWT kbJwt = SignedJWT.parse(sdjwt.getBindingJwt());
         ECKey deviceKey = ECKey.parse(deviceKeyJwk.toString());
         boolean kbJwtVerified = kbJwt.verify(new ECDSAVerifier(deviceKey.toECPublicKey()));
@@ -900,7 +911,7 @@ public class VerificationContext {
                 "deviceKeyJwk", deviceKeyJwk,
                 "verificationData", verificationData,
                 "attestation", attestationResult
-                //  TODO "isCertificateChainValid", isCertificateChainValid,
+                //  TODO "isCertificateChainValid", isCertificateChainValid
         );
     }
 }

@@ -35,8 +35,20 @@ public class CredentialRequestHelper {
                         .getNamespaces().get(EUPersonalID.EUPID_NAMESPACE)
                         .getDataElements().get("given_name").getAttribute().getIdentifier();
 
+                var nationality = EUPersonalID.INSTANCE.getDocumentType().getMdocDocumentType()
+                        .getNamespaces().get(EUPersonalID.EUPID_NAMESPACE)
+                        .getDataElements().get("nationality").getAttribute().getIdentifier();
+
+                var issuing_country = EUPersonalID.INSTANCE.getDocumentType().getMdocDocumentType()
+                        .getNamespaces().get(EUPersonalID.EUPID_NAMESPACE)
+                        .getDataElements().get("issuing_country").getAttribute().getIdentifier();
+
+                var birth_date = EUPersonalID.INSTANCE.getDocumentType().getMdocDocumentType()
+                        .getNamespaces().get(EUPersonalID.EUPID_NAMESPACE)
+                        .getDataElements().get("birth_date").getAttribute().getIdentifier();
+
                 var namespacesAndValues = new HashMap<String, Map<String,Boolean>>();
-                namespacesAndValues.put(EUPersonalID.EUPID_NAMESPACE, Map.of(attrFamilyName, true, attrGivenName, true));
+                namespacesAndValues.put(EUPersonalID.EUPID_NAMESPACE, Map.of(attrFamilyName, true, attrGivenName, true, nationality, true, issuing_country, true, birth_date, true));
 
                 if (includeAttestation) {
                     namespacesAndValues.put(TRUST_TECH_NAMESPACE, Map.of(TRUST_TECH_ATTESTATION_ATTRIBUTE, true, TRUST_TECH_PLATFORM_ATTRIBUTE, true));
@@ -56,8 +68,20 @@ public class CredentialRequestHelper {
                         .getNamespaces().get(DrivingLicense.MDL_NAMESPACE)
                         .getDataElements().get("given_name").getAttribute().getIdentifier();
 
+                var nationality = EUPersonalID.INSTANCE.getDocumentType().getMdocDocumentType()
+                        .getNamespaces().get(EUPersonalID.EUPID_NAMESPACE)
+                        .getDataElements().get("nationality").getAttribute().getIdentifier();
+
+                var issuing_country = EUPersonalID.INSTANCE.getDocumentType().getMdocDocumentType()
+                        .getNamespaces().get(EUPersonalID.EUPID_NAMESPACE)
+                        .getDataElements().get("issuing_country").getAttribute().getIdentifier();
+
+                var birth_date = EUPersonalID.INSTANCE.getDocumentType().getMdocDocumentType()
+                        .getNamespaces().get(EUPersonalID.EUPID_NAMESPACE)
+                        .getDataElements().get("birth_date").getAttribute().getIdentifier();
+
                 var namespacesAndValues = new HashMap<String, Map<String,Boolean>>();
-                namespacesAndValues.put(DrivingLicense.MDL_NAMESPACE, Map.of(attrFamilyName, true, attrGivenName, true));
+                namespacesAndValues.put(DrivingLicense.MDL_NAMESPACE, Map.of(attrFamilyName, true, attrGivenName, true, nationality, true, issuing_country, true, birth_date, true));
 
                 if (includeAttestation) {
                     namespacesAndValues.put(TRUST_TECH_NAMESPACE, Map.of(TRUST_TECH_ATTESTATION_ATTRIBUTE, true, TRUST_TECH_PLATFORM_ATTRIBUTE, true));

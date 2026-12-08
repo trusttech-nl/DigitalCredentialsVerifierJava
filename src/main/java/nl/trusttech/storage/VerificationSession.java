@@ -2,6 +2,8 @@ package nl.trusttech.storage;
 
 import java.util.Map;
 
+// 6. Medium: the document type is never compared with the request
+// TODO save deviceRequest
 public class VerificationSession {
     public String encryptionInfoBase64Url;
     public byte[] privateKey;

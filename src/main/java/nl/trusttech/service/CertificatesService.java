@@ -34,9 +34,9 @@ public class CertificatesService {
                 new CollectionCertStoreParameters(certs)
         );
 
-        // 3. PKIX параметры
+        // 8. Medium: no revocation
         PKIXParameters params = new PKIXParameters(trustAnchors);
-        params.setRevocationEnabled(false); // можно включить CRL/OCSP позже
+        params.setRevocationEnabled(false); // TODO turn on CRL/OCSP
         params.addCertStore(certStore);
 
         // 4. Build certificate path starting from leaf (must include all intermediates, excluding root trust anchor)
