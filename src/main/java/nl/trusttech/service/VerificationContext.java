@@ -12,14 +12,16 @@ import nl.trusttech.storage.ISessionStorage;
 import nl.trusttech.storage.VerificationSession;
 import nl.trusttech.utils.Utils;
 import org.multipaz.cbor.*;
-import org.multipaz.documenttype.knowntypes.EUPersonalID;
 import org.multipaz.mdoc.request.DeviceRequest;
 import org.multipaz.mdoc.request.DocRequestInfo;
 
 // can we use it?
 import com.authlete.sd.SDJWT;
 import com.authlete.sd.SDObjectDecoder;
+import com.nimbusds.jose.JOSEException;
+import com.nimbusds.jose.jwk.Curve;
 import com.nimbusds.jose.jwk.ECKey;
+import com.nimbusds.jose.jwk.JWK;
 import com.nimbusds.jose.crypto.ECDSAVerifier;
 import com.nimbusds.jwt.JWTClaimsSet;
 import com.nimbusds.jwt.SignedJWT;
@@ -53,6 +55,41 @@ public class VerificationContext {
         this.issuerRoot = issuerRoot;
         this.sessionStorage = sessionStorage;
         this.verifierOrigin = verifierOrigin;
+    }
+
+    private static String thumbprint(JWK key) {
+        try {
+            return key.computeThumbprint().toString();
+        } catch (JOSEException e) {
+            throw new IllegalArgumentException("Unable to compute JWK thumbprint", e);
+        }
+    }
+
+    private static boolean isSameKey(ECKey key, X509Certificate cert) {
+        if (cert == null || !(cert.getPublicKey() instanceof ECPublicKey certKey)) {
+            return false;
+        }
+        try {
+            ECKey certJwk = new ECKey.Builder(Curve.forECParameterSpec(certKey.getParams()), certKey).build();
+            return thumbprint(certJwk).equals(thumbprint(key));
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private static ECKey parseDidJwk(String did) {
+        // did:jwk:<base64url(jwk)>, optionally followed by a DID URL fragment (#0)
+        String encoded = did.substring("did:jwk:".length());
+        int hash = encoded.indexOf('#');
+        if (hash >= 0) {
+            encoded = encoded.substring(0, hash);
+        }
+        try {
+            String jwkJson = new String(Base64.getUrlDecoder().decode(encoded), StandardCharsets.UTF_8);
+            return ECKey.parse(jwkJson).toPublicJWK();
+        } catch (Exception e) {
+            throw new RuntimeException("Invalid did:jwk issuer", e);
+        }
     }
 
     public static class Builder {
@@ -165,11 +202,6 @@ public class VerificationContext {
         Map<String, Object> meta;
         switch (format) {
             case MDOC -> {
-//                claims = fields.fields.keySet().stream()
-//                        .map(attributeName -> Map.<String, Object>of(
-//                                "path", List.of(namespace, attributeName)
-//                        ))
-//                        .collect(Collectors.toList());
                 claims = fields.nameSpacesAndFields.entrySet().stream()
                         .flatMap(entry -> {
                             String localNamespace = entry.getKey();
@@ -182,11 +214,6 @@ public class VerificationContext {
                 meta = Map.of("doctype_value", fields.docType);
             }
             case DS_SD_JWT -> {
-//                claims = fields.fields.keySet().stream()
-//                        .map(attributeName -> Map.<String, Object>of(
-//                                "path", List.of(attributeName)
-//                        ))
-//                        .collect(Collectors.toList());
                 claims = fields.nameSpacesAndFields.entrySet().stream()
                         .flatMap(entry -> {
                             String localNamespace = entry.getKey();
@@ -240,9 +267,71 @@ public class VerificationContext {
         return parts.length >= 3;
     }
 
-    public Map<String, Object> verifyAndroid(VerificationSession sessionData, String dcApiJwtEncryptedResponce, Map<String, List<String>> dcApiVpToken) {
+    /**
+     * Only for Android
+     * Requested format of every credential in the DCQL query, by credential id.
+     * The response (vp_token) is keyed by the same ids.
+     */
+    private static Map<String, OpenIdConstants.CredentialFormat> getRequestedFormats(VerificationSession sessionData) {
+        List<Map<String, Object>> credentials;
+        try {
+            var request = (Map<String, Object>) sessionData.openidVP.get("request");
+            var query = (Map<String, Object>) request.get("dcql_query");
+            credentials = (List<Map<String, Object>>) query.get("credentials");
+        } catch (Exception e) {
+            throw new RuntimeException("Unable to read requested credentials from session", e);
+        }
+        if (credentials == null || credentials.isEmpty()) {
+            throw new RuntimeException("No requested credentials in session");
+        }
 
-        var credValues = new ArrayList<String>();
+        Map<String, OpenIdConstants.CredentialFormat> formats = new LinkedHashMap<>();
+        for (var credential : credentials) {
+            if (!(credential.get("id") instanceof String id)) {
+                throw new RuntimeException("Requested credential has no id");
+            }
+            if (formats.put(id, parseCredentialFormat(credential.get("format"))) != null) {
+                throw new RuntimeException("Duplicate requested credential id: " + id);
+            }
+        }
+        return formats;
+    }
+
+    private static OpenIdConstants.CredentialFormat parseCredentialFormat(Object format) {
+        if (format instanceof OpenIdConstants.CredentialFormat credentialFormat) {
+            return credentialFormat;
+        }
+        // the session may come back from storage with the format as a string
+        if (format instanceof String value) {
+            for (var credentialFormat : OpenIdConstants.CredentialFormat.values()) {
+                if (credentialFormat.getValue().equals(value) || credentialFormat.name().equals(value)) {
+                    return credentialFormat;
+                }
+            }
+        }
+        throw new RuntimeException("Unsupported requested credential format: " + format);
+    }
+
+    private Map<String, Object> verifyAndroidCredential(String credValue, OpenIdConstants.CredentialFormat requestedFormat, VerificationSession sessionData) throws Exception {
+        switch (requestedFormat) {
+            case MDOC -> {
+                if (isJwt(credValue)) {
+                    throw new RuntimeException("Requested mso_mdoc credential, but the response is in another format");
+                }
+                return verifyAndroidMdoc(credValue, sessionData);
+            }
+            case DS_SD_JWT -> {
+                if (!isJwt(credValue)) {
+                    throw new RuntimeException("Requested dc+sd-jwt credential, but the response is in another format");
+                }
+                return verifyAndroidSdJwt(credValue, sessionData);
+            }
+            default -> throw new RuntimeException("Unsupported requested credential format: " + requestedFormat);
+        }
+    }
+
+    public Map<String, Object> verifyAndroid(VerificationSession sessionData, String dcApiJwtEncryptedResponce, Map<String, List<String>> dcApiVpToken) {
+        Map<String, List<String>> vpTokens = new LinkedHashMap<>();
         if (((Map<String, Object>) sessionData.openidVP.get("request")).get("response_mode") == OpenIdConstants.ResponseMode.DC_API_JWT) {
             if (dcApiJwtEncryptedResponce == null || dcApiJwtEncryptedResponce.isEmpty()) {
                 throw new RuntimeException("No dcApiJwtEncryptedResponce provided to handle DC_API_JWT response mode");
@@ -255,8 +344,13 @@ public class VerificationContext {
                 var credMap = Utils.jsonToMap(decrypted.payload());
 
                 var vpToken = (Map<String, Object>) credMap.get("vp_token");
-                ArrayList tokens = (ArrayList) vpToken.get("cred1"); // TODO remove hardcode and get identifier from request
-                credValues.add((String) tokens.get(0));
+                for (var entry : vpToken.entrySet()) {
+                    var values = new ArrayList<String>();
+                    for (Object value : (List<?>) entry.getValue()) {
+                        values.add((String) value);
+                    }
+                    vpTokens.put(entry.getKey(), values);
+                }
 
                 System.out.println(decrypted);
             } catch (IOException e) {
@@ -265,20 +359,22 @@ public class VerificationContext {
                 throw new RuntimeException(e);
             }
         } else if (((Map<String, Object>) sessionData.openidVP.get("request")).get("response_mode") == OpenIdConstants.ResponseMode.DC_API) {
-
-            for (String credname : dcApiVpToken.keySet()) {
-                var values = dcApiVpToken.get(credname);
-                credValues.addAll(values);
-            }
+            vpTokens.putAll(dcApiVpToken);
         }
 
+        var requestedFormats = getRequestedFormats(sessionData);
         List<Map<String, Object>> claims = new ArrayList<>();
-        for (var credValue : credValues) {
-            try {
-                var verificationRes = isJwt(credValue) ? verifyAndroidSdJwt(credValue, sessionData) : verifyAndroidMdoc(credValue, sessionData);
-                claims.add(verificationRes);
-            } catch (Exception e) {
-                throw new RuntimeException(e);
+        for (var entry : vpTokens.entrySet()) {
+            var requestedFormat = requestedFormats.get(entry.getKey());
+            if (requestedFormat == null) {
+                throw new RuntimeException("Response contains a credential that was not requested: " + entry.getKey());
+            }
+            for (var credValue : entry.getValue()) {
+                try {
+                    claims.add(verifyAndroidCredential(credValue, requestedFormat, sessionData));
+                } catch (Exception e) {
+                    throw new RuntimeException(e);
+                }
             }
         }
 
@@ -409,6 +505,9 @@ public class VerificationContext {
             }
         }
 
+        // 9. Medium: failed checks don't stop verification
+        // TODO check the openid4vp if isIssuerAuthValid/isDeviceAuthValid/isValueDigestsValid etc is false should we stop the verification
+        // TODO check with Jeroen
         return Map.of(
                 "verificationData", verificationData,
                 "isIssuerAuthValid", isIssuerAuthValid,
@@ -698,6 +797,8 @@ public class VerificationContext {
         var documents = cborDecoded.getAsMap().get(new Tstr("documents")).getAsArray();
         var documentMap = documents.get(0).getAsMap();
 
+        // 6. Medium: the document type is never compared with the request
+        // TODO compare docType with docType from deviceRequest
         var docType = documentMap.get(new Tstr("docType")).getAsTstr();
         var docDeviceSigned = documentMap.get(new Tstr("deviceSigned")).getAsMap();
         var docIssuerSigned = documentMap.get(new Tstr("issuerSigned")).getAsMap();
@@ -818,12 +919,18 @@ public class VerificationContext {
         if (iss == null || !iss.startsWith("did:jwk:")) {
             throw new RuntimeException("Unsupported issuer");
         }
-        String encoded = iss.split(":")[2];
-        String jwkJson = new String(
-                Base64.getUrlDecoder().decode(encoded),
-                StandardCharsets.UTF_8
-        );
-        ECKey issuerKey = ECKey.parse(jwkJson);
+        ECKey issuerKey = parseDidJwk(iss);
+
+        if (!isSameKey(issuerKey, issuerLeaf)) {
+            throw new RuntimeException("Untrusted SD-JWT issuer");
+        }
+
+        var isCertificateChainValid = true;
+        try {
+            CertificatesService.certificateChainValidation(issuerLeaf, issuerIntermediate, issuerRoot);
+        } catch (Exception e) {
+            isCertificateChainValid = false;
+        }
 
         // Verify signature
         boolean verified = jwt.verify(new ECDSAVerifier(issuerKey.toECPublicKey()));
@@ -874,6 +981,8 @@ public class VerificationContext {
         deviceKeyJwk.put("x", jwk.get("x").toString());
         deviceKeyJwk.put("y", jwk.get("y").toString());
 
+        // 2. High: the SD-JWT key binding is not checked against the session
+        // TODO we should check the nonce and exp date :)
         SignedJWT kbJwt = SignedJWT.parse(sdjwt.getBindingJwt());
         ECKey deviceKey = ECKey.parse(deviceKeyJwk.toString());
         boolean kbJwtVerified = kbJwt.verify(new ECDSAVerifier(deviceKey.toECPublicKey()));
@@ -899,8 +1008,8 @@ public class VerificationContext {
                 "isValueDigestsValid", isValueDigestsValid,
                 "deviceKeyJwk", deviceKeyJwk,
                 "verificationData", verificationData,
-                "attestation", attestationResult
-                //  TODO "isCertificateChainValid", isCertificateChainValid,
+                "attestation", attestationResult,
+                "isCertificateChainValid", isCertificateChainValid
         );
     }
 }
