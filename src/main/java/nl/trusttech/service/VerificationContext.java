@@ -19,7 +19,10 @@ import org.multipaz.mdoc.request.DocRequestInfo;
 // can we use it?
 import com.authlete.sd.SDJWT;
 import com.authlete.sd.SDObjectDecoder;
+import com.nimbusds.jose.JOSEException;
+import com.nimbusds.jose.jwk.Curve;
 import com.nimbusds.jose.jwk.ECKey;
+import com.nimbusds.jose.jwk.JWK;
 import com.nimbusds.jose.crypto.ECDSAVerifier;
 import com.nimbusds.jwt.JWTClaimsSet;
 import com.nimbusds.jwt.SignedJWT;
@@ -53,6 +56,41 @@ public class VerificationContext {
         this.issuerRoot = issuerRoot;
         this.sessionStorage = sessionStorage;
         this.verifierOrigin = verifierOrigin;
+    }
+
+    private static String thumbprint(JWK key) {
+        try {
+            return key.computeThumbprint().toString();
+        } catch (JOSEException e) {
+            throw new IllegalArgumentException("Unable to compute JWK thumbprint", e);
+        }
+    }
+
+    private static boolean isSameKey(ECKey key, X509Certificate cert) {
+        if (cert == null || !(cert.getPublicKey() instanceof ECPublicKey certKey)) {
+            return false;
+        }
+        try {
+            ECKey certJwk = new ECKey.Builder(Curve.forECParameterSpec(certKey.getParams()), certKey).build();
+            return thumbprint(certJwk).equals(thumbprint(key));
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    private static ECKey parseDidJwk(String did) {
+        // did:jwk:<base64url(jwk)>, optionally followed by a DID URL fragment (#0)
+        String encoded = did.substring("did:jwk:".length());
+        int hash = encoded.indexOf('#');
+        if (hash >= 0) {
+            encoded = encoded.substring(0, hash);
+        }
+        try {
+            String jwkJson = new String(Base64.getUrlDecoder().decode(encoded), StandardCharsets.UTF_8);
+            return ECKey.parse(jwkJson).toPublicJWK();
+        } catch (Exception e) {
+            throw new RuntimeException("Invalid did:jwk issuer", e);
+        }
     }
 
     public static class Builder {
@@ -165,11 +203,6 @@ public class VerificationContext {
         Map<String, Object> meta;
         switch (format) {
             case MDOC -> {
-//                claims = fields.fields.keySet().stream()
-//                        .map(attributeName -> Map.<String, Object>of(
-//                                "path", List.of(namespace, attributeName)
-//                        ))
-//                        .collect(Collectors.toList());
                 claims = fields.nameSpacesAndFields.entrySet().stream()
                         .flatMap(entry -> {
                             String localNamespace = entry.getKey();
@@ -182,11 +215,6 @@ public class VerificationContext {
                 meta = Map.of("doctype_value", fields.docType);
             }
             case DS_SD_JWT -> {
-//                claims = fields.fields.keySet().stream()
-//                        .map(attributeName -> Map.<String, Object>of(
-//                                "path", List.of(attributeName)
-//                        ))
-//                        .collect(Collectors.toList());
                 claims = fields.nameSpacesAndFields.entrySet().stream()
                         .flatMap(entry -> {
                             String localNamespace = entry.getKey();
@@ -350,7 +378,7 @@ public class VerificationContext {
         var pValue = Cbor.INSTANCE.decode(pValueEncoded);
         var validityInfo = pValue.getAsMap().get(new Tstr("validityInfo")).getAsMap();
         try {
-//            checkCredentialValidity(validityInfo);
+            checkCredentialValidity(validityInfo);
         } catch (Exception e) {
             throw new RuntimeException("Credential expired or not yet valid");
         }
@@ -823,19 +851,21 @@ public class VerificationContext {
         if (iss == null || !iss.startsWith("did:jwk:")) {
             throw new RuntimeException("Unsupported issuer");
         }
-        String encoded = iss.split(":")[2];
-        String jwkJson = new String(
-                Base64.getUrlDecoder().decode(encoded),
-                StandardCharsets.UTF_8
-        );
-        ECKey issuerKey = ECKey.parse(jwkJson);
+        ECKey issuerKey = parseDidJwk(iss);
+
+        if (!isSameKey(issuerKey, issuerLeaf)) {
+            throw new RuntimeException("Untrusted SD-JWT issuer");
+        }
+
+        var isCertificateChainValid = true;
+        try {
+            CertificatesService.certificateChainValidation(issuerLeaf, issuerIntermediate, issuerRoot);
+        } catch (Exception e) {
+            isCertificateChainValid = false;
+        }
 
         // Verify signature
         boolean verified = jwt.verify(new ECDSAVerifier(issuerKey.toECPublicKey()));
-
-        // A self-signed SD-JWT is accepted as genuine, also when the verifier asked for an
-        // mdoc and on the encrypted path
-        // TODO please add check for issuerKey: if it connects issueLeafCert, issueIntermediateCert, issueRootCert
         boolean isIssuerAuthValid = verified;
 
         if (!verified) {
@@ -910,8 +940,8 @@ public class VerificationContext {
                 "isValueDigestsValid", isValueDigestsValid,
                 "deviceKeyJwk", deviceKeyJwk,
                 "verificationData", verificationData,
-                "attestation", attestationResult
-                //  TODO "isCertificateChainValid", isCertificateChainValid
+                "attestation", attestationResult,
+                "isCertificateChainValid", isCertificateChainValid
         );
     }
 }
