@@ -5,9 +5,12 @@ import nl.trusttech.constants.CborConstants;
 import nl.trusttech.utils.Utils;
 import org.multipaz.cbor.DataItem;
 
+import org.bouncycastle.asn1.ASN1EncodableVector;
+import org.bouncycastle.asn1.ASN1Integer;
+import org.bouncycastle.asn1.DERSequence;
+
 import javax.crypto.KeyAgreement;
 import java.io.ByteArrayInputStream;
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.math.BigInteger;
 import java.security.*;
@@ -137,33 +140,9 @@ public class KeyFormattingHelper {
     }
 
     public static byte[] rawToDer(byte[] r, byte[] s) throws IOException {
-        byte[] rEnc = encodeInt(r);
-        byte[] sEnc = encodeInt(s);
-
-        int totalLen = rEnc.length + sEnc.length;
-
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-        out.write(0x30);
-        out.write(totalLen);
-        out.write(rEnc);
-        out.write(sEnc);
-
-        return out.toByteArray();
-    }
-
-    private static byte[] encodeInt(byte[] buf) throws IOException {
-        ByteArrayOutputStream out = new ByteArrayOutputStream();
-
-        if ((buf[0] & 0x80) != 0) {
-            out.write(0x02);
-            out.write(buf.length + 1);
-            out.write(0x00);
-        } else {
-            out.write(0x02);
-            out.write(buf.length);
-        }
-
-        out.write(buf);
-        return out.toByteArray();
+        ASN1EncodableVector vector = new ASN1EncodableVector();
+        vector.add(new ASN1Integer(new BigInteger(1, r)));
+        vector.add(new ASN1Integer(new BigInteger(1, s)));
+        return new DERSequence(vector).getEncoded();
     }
 }

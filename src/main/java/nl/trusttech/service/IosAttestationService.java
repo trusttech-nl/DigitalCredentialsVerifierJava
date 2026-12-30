@@ -3,8 +3,21 @@ package nl.trusttech.service;
 import org.multipaz.cbor.Cbor;
 import org.multipaz.cbor.Tstr;
 
+import org.bouncycastle.asn1.ASN1Encodable;
+import org.bouncycastle.asn1.ASN1Integer;
+import org.bouncycastle.asn1.ASN1OctetString;
+import org.bouncycastle.asn1.ASN1Primitive;
+import org.bouncycastle.asn1.ASN1Sequence;
+import org.bouncycastle.asn1.ASN1Set;
+import org.bouncycastle.asn1.ASN1TaggedObject;
+import org.bouncycastle.cert.X509CertificateHolder;
+import org.bouncycastle.cert.jcajce.JcaX509CertificateConverter;
+import org.bouncycastle.cms.CMSSignedData;
+import org.bouncycastle.cms.SignerInformation;
+import org.bouncycastle.cms.jcajce.JcaSimpleSignerInfoVerifierBuilder;
+import org.bouncycastle.util.Store;
+
 import java.io.ByteArrayInputStream;
-import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.net.MalformedURLException;
@@ -24,6 +37,11 @@ public class IosAttestationService {
     // 11. Low: Apple's root certificate is downloaded on every iOS verification
     // TODO load once when we set up our service
     private static final String APPLE_APP_ATTESTATION_ROOT_CA = "https://www.apple.com/certificateauthority/Apple_App_Attestation_Root_CA.pem";
+
+    // Trust anchor for the embedded receipt's CMS signature. The receipt is signed by
+    // "Application Attestation Fraud Receipt Signing" -> "Apple Application Integration CA 5 - G1"
+    // -> this root, which is a different anchor than the App Attest chain above.
+    private static final String APPLE_ROOT_CA_G3 = "https://www.apple.com/certificateauthority/AppleRootCA-G3.cer";
 
     public static Map<String, Object> checkIosAttest(String iosAttestation) {
         var attestationBytes = Base64.getDecoder().decode(iosAttestation);
@@ -61,14 +79,17 @@ public class IosAttestationService {
             byte[] nonce = extractAppAttestNonce(leafCert);
             System.out.println("Leaf nonce:     " + toHex(nonce));
 
+            // --- Apple receipt: verify its CMS signature before trusting any field ---
+            CMSSignedData receiptCms = new CMSSignedData(receipt);
+            var appleRootG3 = (X509Certificate) factory.generateCertificate(
+                    URI.create(APPLE_ROOT_CA_G3).toURL().openStream());
+            verifyReceiptSignature(receiptCms, appleRootG3);
+
             // --- App ID, receipt type and environment from the embedded Apple receipt ---
-            Map<Integer, byte[]> receiptFields = parseReceiptFields(receipt);
+            Map<Integer, byte[]> receiptFields = parseReceiptFields(receiptCms);
             String appId = asString(receiptFields.get(RECEIPT_FIELD_APP_ID));
             String receiptType = asString(receiptFields.get(RECEIPT_FIELD_TYPE));
             String environment = asString(receiptFields.get(RECEIPT_FIELD_ENVIRONMENT));
-            System.out.println("Receipt App ID:      " + appId);
-            System.out.println("Receipt Type:        " + receiptType);
-            System.out.println("Receipt Environment: " + environment);
 
             Map<String, Object> attestObject = Map.of(
                     "appId", appId,
@@ -127,66 +148,90 @@ public class IosAttestationService {
      * Extracts the attestation nonce from the leaf certificate extension
      * {@code 1.2.840.113635.100.8.2}, whose value is {@code SEQUENCE { [1] EXPLICIT OCTET STRING nonce }}.
      */
-    private static byte[] extractAppAttestNonce(X509Certificate leaf) {
+    private static byte[] extractAppAttestNonce(X509Certificate leaf) throws IOException {
         byte[] extensionValue = leaf.getExtensionValue(APPLE_NONCE_OID);
         if (extensionValue == null) {
             throw new IllegalStateException("Leaf is missing the Apple App Attest nonce extension " + APPLE_NONCE_OID);
         }
         // getExtensionValue wraps the extension in an outer DER OCTET STRING.
-        Asn1 outerOctet = new BerParser(extensionValue, 0).parse();
-        Asn1 sequence = new BerParser(extensionValue, outerOctet.contentStart).parse();
-        Asn1 context1 = sequence.children.get(0);          // [1] EXPLICIT
-        Asn1 nonceOctet = context1.children.get(0);        // OCTET STRING
-        return Arrays.copyOfRange(extensionValue, nonceOctet.contentStart, nonceOctet.contentEnd);
+        ASN1OctetString outer = ASN1OctetString.getInstance(ASN1Primitive.fromByteArray(extensionValue));
+        ASN1Sequence sequence = ASN1Sequence.getInstance(outer.getOctets());
+        ASN1TaggedObject context1 = ASN1TaggedObject.getInstance(sequence.getObjectAt(0)); // [1] EXPLICIT
+        ASN1OctetString nonceOctet = ASN1OctetString.getInstance(context1.getExplicitBaseObject());
+        return nonceOctet.getOctets();
     }
 
     /**
-     * Parses the Apple receipt (a CMS SignedData, BER-encoded with indefinite lengths) and returns the
-     * payload fields keyed by their integer type. Each field is {@code SEQUENCE { INTEGER type, INTEGER version, OCTET STRING value }}.
+     * Verifies that the receipt's CMS SignedData is signed by Apple: the signer's cryptographic
+     * signature over the eContent must be valid, and the signer certificate must chain to the
+     * pinned Apple Root CA - G3. Throws if any signer fails or the receipt is unsigned.
      */
-    private static Map<Integer, byte[]> parseReceiptFields(byte[] receipt) {
-        Asn1 contentInfo = new BerParser(receipt, 0).parse();           // ContentInfo SEQUENCE
-        Asn1 content = contentInfo.children.get(1);                     // [0] EXPLICIT content
-        Asn1 signedData = content.children.get(0);                      // SignedData SEQUENCE
-        Asn1 encapContentInfo = signedData.children.get(2);            // EncapsulatedContentInfo SEQUENCE
-        Asn1 eContent = encapContentInfo.children.get(1);              // [0] EXPLICIT eContent
-        Asn1 payloadOctet = eContent.children.get(0);                  // OCTET STRING (possibly chunked)
+    @SuppressWarnings("unchecked")
+    private static void verifyReceiptSignature(CMSSignedData cms, X509Certificate appleRootG3) throws Exception {
+        Store<X509CertificateHolder> certStore = cms.getCertificates();
+        Collection<SignerInformation> signers = cms.getSignerInfos().getSigners();
+        if (signers.isEmpty()) {
+            throw new SecurityException("Apple receipt is not signed");
+        }
 
-        byte[] payload = octetStringBytes(receipt, payloadOctet);
-        Asn1 fieldSet = new BerParser(payload, 0).parse();            // SET OF field
+        JcaX509CertificateConverter converter = new JcaX509CertificateConverter();
+        List<Certificate> chainCerts = new ArrayList<>();
+        for (X509CertificateHolder holder : certStore.getMatches(null)) {
+            chainCerts.add(converter.getCertificate(holder));
+        }
 
+        for (SignerInformation signer : signers) {
+            Collection<X509CertificateHolder> matches = certStore.getMatches(signer.getSID());
+            if (matches.isEmpty()) {
+                throw new SecurityException("No certificate for receipt signer");
+            }
+            X509Certificate signerCert = converter.getCertificate(matches.iterator().next());
+
+            if (!signer.verify(new JcaSimpleSignerInfoVerifierBuilder().build(signerCert))) {
+                throw new SecurityException("Apple receipt signature is invalid");
+            }
+            verifyChainsToAppleRoot(signerCert, chainCerts, appleRootG3);
+        }
+    }
+
+    /**
+     * PKIX path validation of {@code signerCert} up to {@code appleRootG3}, using the other
+     * certificates embedded in the receipt as intermediates. Revocation is intentionally not
+     * checked (OCSP would require per-request network access and the signing certs are short-lived).
+     */
+    private static void verifyChainsToAppleRoot(X509Certificate signerCert, List<Certificate> candidates, X509Certificate appleRootG3) throws GeneralSecurityException {
+        X509CertSelector target = new X509CertSelector();
+        target.setCertificate(signerCert);
+
+        PKIXBuilderParameters params = new PKIXBuilderParameters(
+                Set.of(new TrustAnchor(appleRootG3, null)), target);
+        params.addCertStore(CertStore.getInstance("Collection", new CollectionCertStoreParameters(candidates)));
+        params.setRevocationEnabled(false);
+
+        CertPathBuilder.getInstance("PKIX").build(params); // throws if no trusted path exists
+    }
+
+    /**
+     * Returns the Apple receipt payload fields keyed by their integer type. Each field is
+     * {@code SEQUENCE { INTEGER type, INTEGER version, OCTET STRING value }}. The caller must
+     * verify the CMS signature first.
+     */
+    private static Map<Integer, byte[]> parseReceiptFields(CMSSignedData cms) throws IOException {
+        if (cms.getSignedContent() == null) {
+            throw new IllegalStateException("Apple receipt has no embedded content");
+        }
+        byte[] payload = (byte[]) cms.getSignedContent().getContent();
+
+        ASN1Set fieldSet = ASN1Set.getInstance(ASN1Primitive.fromByteArray(payload)); // SET OF field
         Map<Integer, byte[]> fields = new HashMap<>();
-        // 3. High: one small request exhausts the verifier's memory
-        // TODO check intValue() method - is it correct solution?
-        for (Asn1 field : fieldSet.children) {
-            int type = intValue(payload, field.children.get(0));
-            Asn1 value = field.children.get(2);
-            fields.put(type, Arrays.copyOfRange(payload, value.contentStart, value.contentEnd));
+        for (ASN1Encodable element : fieldSet) {
+            ASN1Sequence field = ASN1Sequence.getInstance(element);
+            // intValueExact throws on anything that doesn't fit a signed int, so an oversized
+            // length can't overflow into a bogus field type.
+            int type = ASN1Integer.getInstance(field.getObjectAt(0)).intValueExact();
+            fields.put(type, ASN1OctetString.getInstance(field.getObjectAt(2)).getOctets());
         }
         return fields;
-    }
-
-    /**
-     * Returns the content of an OCTET STRING, concatenating the segments of a constructed (chunked)
-     * OCTET STRING when the value was BER-encoded in pieces.
-     */
-    private static byte[] octetStringBytes(byte[] data, Asn1 octet) {
-        if (!octet.constructed) {
-            return Arrays.copyOfRange(data, octet.contentStart, octet.contentEnd);
-        }
-        var out = new ByteArrayOutputStream();
-        for (Asn1 chunk : octet.children) {
-            out.write(data, chunk.contentStart, chunk.contentEnd - chunk.contentStart);
-        }
-        return out.toByteArray();
-    }
-
-    private static int intValue(byte[] data, Asn1 integer) {
-        int value = 0;
-        for (int i = integer.contentStart; i < integer.contentEnd; i++) {
-            value = (value << 8) | (data[i] & 0xFF);
-        }
-        return value;
     }
 
     private static String asString(byte[] value) {
@@ -199,69 +244,5 @@ public class IosAttestationService {
             sb.append(Character.forDigit((b >> 4) & 0xF, 16)).append(Character.forDigit(b & 0xF, 16));
         }
         return sb.toString();
-    }
-
-    /**
-     * Minimal ASN.1 node: enough structure to navigate CMS/receipt and certificate extensions.
-     */
-    private static final class Asn1 {
-        int tag;
-        boolean constructed;
-        int contentStart;
-        int contentEnd;
-        final List<Asn1> children = new ArrayList<>();
-    }
-
-    /**
-     * BER reader supporting both definite and indefinite (0x80) lengths, as used by Apple receipts.
-     */
-    private static final class BerParser {
-        private final byte[] data;
-        private int pos;
-
-        BerParser(byte[] data, int pos) {
-            this.data = data;
-            this.pos = pos;
-        }
-
-        Asn1 parse() {
-            Asn1 node = new Asn1();
-            int tag = data[pos++] & 0xFF;
-            node.tag = tag;
-            node.constructed = (tag & 0x20) != 0;
-
-            int lengthByte = data[pos++] & 0xFF;
-            if (lengthByte == 0x80) {
-                // Indefinite length: children run until the end-of-contents marker (00 00).
-                node.constructed = true;
-                node.contentStart = pos;
-                while (!((data[pos] & 0xFF) == 0x00 && (data[pos + 1] & 0xFF) == 0x00)) {
-                    node.children.add(parse());
-                }
-                node.contentEnd = pos;
-                pos += 2; // consume end-of-contents
-            } else {
-                int length;
-                if ((lengthByte & 0x80) == 0) {
-                    length = lengthByte;
-                } else {
-                    int numBytes = lengthByte & 0x7F;
-                    length = 0;
-                    for (int i = 0; i < numBytes; i++) {
-                        length = (length << 8) | (data[pos++] & 0xFF);
-                    }
-                }
-                node.contentStart = pos;
-                node.contentEnd = pos + length;
-                if (node.constructed) {
-                    while (pos < node.contentEnd) {
-                        node.children.add(parse());
-                    }
-                } else {
-                    pos = node.contentEnd;
-                }
-            }
-            return node;
-        }
     }
 }

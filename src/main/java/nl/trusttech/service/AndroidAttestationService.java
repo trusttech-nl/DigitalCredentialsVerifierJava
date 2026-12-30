@@ -2,9 +2,15 @@ package nl.trusttech.service;
 
 import com.nimbusds.jose.jwk.ECKey;
 import nl.trusttech.models.AndroidAttestationResult;
-import org.multipaz.asn1.*;
+import org.bouncycastle.asn1.ASN1Enumerated;
+import org.bouncycastle.asn1.ASN1Integer;
+import org.bouncycastle.asn1.ASN1OctetString;
+import org.bouncycastle.asn1.ASN1Primitive;
+import org.bouncycastle.asn1.ASN1Sequence;
+import org.bouncycastle.asn1.ASN1TaggedObject;
 
 import java.io.ByteArrayInputStream;
+import java.io.IOException;
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.security.InvalidKeyException;
@@ -123,23 +129,21 @@ public class AndroidAttestationService {
         return publicKeyToJwk(certificate.getPublicKey());
     }
 
-    private static Map<String, Object> verifyHardwareNonExportableKey(ASN1Sequence seq) {
-        var elements = seq.getElements();
-
-        if (elements.size() != 8) {
+    private static Map<String, Object> verifyHardwareNonExportableKey(ASN1Sequence seq) throws IOException {
+        if (seq.size() != 8) {
             throw new IllegalArgumentException("Invalid attestation structure");
         }
 
-        ASN1Object attestationVersion = elements.get(0);
-        ASN1Object attestationSecurityLevel = elements.get(1);
-        ASN1Object keymasterVersion = elements.get(2);
-        ASN1Integer keymasterSecurityLevel = (ASN1Integer) elements.get(3);
-        ASN1Object attestationChallenge = elements.get(4);
-        ASN1Object uniqueId = elements.get(5);
-        ASN1Object softwareEnforced = elements.get(6);
-        ASN1Object hardwareEnforced = (ASN1Object) elements.get(7);
+        // KeyDescription: [3] keymasterSecurityLevel, [6] softwareEnforced, [7] teeEnforced.
+        ASN1Primitive keymasterSecurityLevel = seq.getObjectAt(3).toASN1Primitive();
+        ASN1Sequence softwareEnforced = ASN1Sequence.getInstance(seq.getObjectAt(6));
+        ASN1Sequence hardwareEnforced = ASN1Sequence.getInstance(seq.getObjectAt(7));
 
-        int securityLevel = new BigInteger(keymasterSecurityLevel.getValue()).intValue();
+        // SecurityLevel is an ENUMERATED; tolerate an INTEGER encoding as well.
+        int securityLevel = (keymasterSecurityLevel instanceof ASN1Enumerated)
+                ? ((ASN1Enumerated) keymasterSecurityLevel).intValueExact()
+                : ASN1Integer.getInstance(keymasterSecurityLevel).intValueExact();
+
         Map<String, Object> keysObj = new HashMap<>();
 
         if (securityLevel == TEE) {
@@ -153,12 +157,11 @@ public class AndroidAttestationService {
         }
 
         Integer origin = null;
-        var hardwareEnforcedElements = ((ASN1Sequence) hardwareEnforced).getElements();
-        for (var i = 0; i < hardwareEnforcedElements.size(); i++) {
-            var element = hardwareEnforcedElements.get(i);
-            var tag = element.getTag();
+        for (int i = 0; i < hardwareEnforced.size(); i++) {
+            ASN1TaggedObject element = ASN1TaggedObject.getInstance(hardwareEnforced.getObjectAt(i));
+            int tag = element.getTagNo();
             if (tag == ORIGIN) {
-                var content = ((ASN1TaggedObject) element).getContent();
+                byte[] content = taggedContent(element);
                 if (content.length >= 3 && content[0] == 0x02) {
                     int length = content[1] & 0xFF;
                     byte[] integerBytes = Arrays.copyOfRange(
@@ -168,7 +171,7 @@ public class AndroidAttestationService {
                 }
             }
             if (tag == 705) {
-                var content = ((ASN1TaggedObject) element).getContent();
+                byte[] content = taggedContent(element);
                 BigInteger version = new BigInteger(
                         Arrays.copyOfRange(content, 2, content.length)
                 );
@@ -181,7 +184,7 @@ public class AndroidAttestationService {
                 keysObj.put("osVersion", major + "." + minor + "." + patch);
             }
             if (tag == 706) {
-                byte[] content = ((ASN1TaggedObject) element).getContent();
+                byte[] content = taggedContent(element);
 
                 BigInteger patchLevel = new BigInteger(
                         Arrays.copyOfRange(content, 2, content.length)
@@ -203,12 +206,11 @@ public class AndroidAttestationService {
             keysObj.put("keyOrigin", "KM_ORIGIN_GENERATED");
         }
 
-        var softwareEnforcedElements = ((ASN1Sequence) softwareEnforced).getElements();
-        for (var i = 0; i < softwareEnforcedElements.size(); i++) {
-            var element = softwareEnforcedElements.get(i);
-            var tag = element.getTag();
+        for (int i = 0; i < softwareEnforced.size(); i++) {
+            ASN1TaggedObject element = ASN1TaggedObject.getInstance(softwareEnforced.getObjectAt(i));
+            int tag = element.getTagNo();
             if (tag == 709) {
-                byte[] content = ((ASN1TaggedObject) element).getContent();
+                byte[] content = taggedContent(element);
                 String packageName = new String(
                         Arrays.copyOfRange(content, 10, 32),
                         StandardCharsets.UTF_8
@@ -216,7 +218,7 @@ public class AndroidAttestationService {
                 keysObj.put("packageName", packageName);
             }
             if (tag == 701) {
-                byte[] content = ((ASN1TaggedObject) element).getContent();
+                byte[] content = taggedContent(element);
 
                 BigInteger timestamp = new BigInteger(
                         Arrays.copyOfRange(content, 2, content.length)
@@ -229,6 +231,15 @@ public class AndroidAttestationService {
         }
 
         return keysObj;
+    }
+
+    /**
+     * DER TLV of the value carried by an explicitly-tagged AuthorizationList entry. This mirrors the
+     * raw bytes the previous parser exposed via getContent(), so the offset arithmetic above (which
+     * skips the inner tag/length) stays valid.
+     */
+    private static byte[] taggedContent(ASN1TaggedObject tagged) throws IOException {
+        return tagged.getBaseObject().toASN1Primitive().getEncoded();
     }
 
     private static ASN1Sequence getCertData(String certBase64) throws Exception {
@@ -248,14 +259,11 @@ public class AndroidAttestationService {
         }
 
         try {
-            ASN1Object extensionASN1 = ASN1.INSTANCE.decode(extensionValue);
-
-            if (!(extensionASN1 instanceof ASN1OctetString)) {
-                throw new IllegalArgumentException("Invalid extension OCTET STRING");
-            }
-
-            ASN1OctetString octetString = (ASN1OctetString) extensionASN1;
-            ASN1Object attestationASN1 = ASN1.INSTANCE.decode(octetString.getValue());
+            // getExtensionValue wraps the extension in an outer DER OCTET STRING. BouncyCastle's
+            // bounded parser rejects the crafted oversize-length inputs that exhausted memory with
+            // the previous hand-rolled parser (finding #2).
+            ASN1OctetString octetString = ASN1OctetString.getInstance(ASN1Primitive.fromByteArray(extensionValue));
+            ASN1Primitive attestationASN1 = ASN1Primitive.fromByteArray(octetString.getOctets());
 
             if (!(attestationASN1 instanceof ASN1Sequence)) {
                 throw new IllegalArgumentException("Attestation is not ASN.1 SEQUENCE");

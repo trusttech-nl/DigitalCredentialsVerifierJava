@@ -18,17 +18,13 @@ import org.multipaz.mdoc.request.DocRequestInfo;
 // can we use it?
 import com.authlete.sd.SDJWT;
 import com.authlete.sd.SDObjectDecoder;
-import com.nimbusds.jose.JOSEException;
-import com.nimbusds.jose.jwk.Curve;
 import com.nimbusds.jose.jwk.ECKey;
-import com.nimbusds.jose.jwk.JWK;
 import com.nimbusds.jose.crypto.ECDSAVerifier;
 import com.nimbusds.jwt.JWTClaimsSet;
 import com.nimbusds.jwt.SignedJWT;
 
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
-import java.nio.charset.StandardCharsets;
 import java.security.*;
 import java.security.cert.CertificateException;
 import java.security.cert.CertificateFactory;
@@ -55,41 +51,6 @@ public class VerificationContext {
         this.issuerRoot = issuerRoot;
         this.sessionStorage = sessionStorage;
         this.verifierOrigin = verifierOrigin;
-    }
-
-    private static String thumbprint(JWK key) {
-        try {
-            return key.computeThumbprint().toString();
-        } catch (JOSEException e) {
-            throw new IllegalArgumentException("Unable to compute JWK thumbprint", e);
-        }
-    }
-
-    private static boolean isSameKey(ECKey key, X509Certificate cert) {
-        if (cert == null || !(cert.getPublicKey() instanceof ECPublicKey certKey)) {
-            return false;
-        }
-        try {
-            ECKey certJwk = new ECKey.Builder(Curve.forECParameterSpec(certKey.getParams()), certKey).build();
-            return thumbprint(certJwk).equals(thumbprint(key));
-        } catch (Exception e) {
-            return false;
-        }
-    }
-
-    private static ECKey parseDidJwk(String did) {
-        // did:jwk:<base64url(jwk)>, optionally followed by a DID URL fragment (#0)
-        String encoded = did.substring("did:jwk:".length());
-        int hash = encoded.indexOf('#');
-        if (hash >= 0) {
-            encoded = encoded.substring(0, hash);
-        }
-        try {
-            String jwkJson = new String(Base64.getUrlDecoder().decode(encoded), StandardCharsets.UTF_8);
-            return ECKey.parse(jwkJson).toPublicJWK();
-        } catch (Exception e) {
-            throw new RuntimeException("Invalid did:jwk issuer", e);
-        }
     }
 
     public static class Builder {
@@ -351,8 +312,6 @@ public class VerificationContext {
                     }
                     vpTokens.put(entry.getKey(), values);
                 }
-
-                System.out.println(decrypted);
             } catch (IOException e) {
                 throw new RuntimeException(e);
             } catch (Exception e) {
@@ -426,13 +385,16 @@ public class VerificationContext {
 
         // ******************************************************************************************
         //  validating issuer's certificate chain - use the same issuer's certificate key to validate that we as server
-        // trust this issuer (list of issuers are hardcoded on server)
+        // trust this issuer (list of issuers is hardcoded on server)
         var unprotected = docIssuerAuthArr.get(1).getAsMap();
         var certDer = unprotected.get(CborConstants.U_INT_33).getAsBstr();
 
         var isCertificateChainValid = true;
         try {
             var leaf = CertificatesService.createCertificateFromDer(certDer);
+            if (!CryptoHelper.isSameKey(leaf, issuerLeaf)) {
+                throw new RuntimeException("Untrusted issuer");
+            }
             CertificatesService.certificateChainValidation(leaf, issuerIntermediate, issuerRoot);
         } catch (Exception e) {
             isCertificateChainValid = false;
@@ -495,9 +457,12 @@ public class VerificationContext {
         // validating actual data - compare computed hashed with hashes from credential
         var isValueDigestsValid = validateCredValuesHash(docIssuerSigned, pValue);
 
+        // Only parse the attestation once the card itself is trustworthy: a failed card can carry a
+        // crafted attestation certificate, and parsing it is the memory-exhaustion vector (finding #2).
+        boolean cardChecksPassed = isIssuerAuthValid && isCertificateChainValid && isDeviceAuthValid && isValueDigestsValid;
         var attestation = verificationData.get("attestation");
         Map<String, Object> attestationResult = null;
-        if (attestation != null) {
+        if (attestation != null && cardChecksPassed) {
             try {
                 attestationResult = IosAttestationService.checkIosAttest(attestation);
             } catch (Exception e) {
@@ -506,8 +471,6 @@ public class VerificationContext {
         }
 
         // 9. Medium: failed checks don't stop verification
-        // TODO check the openid4vp if isIssuerAuthValid/isDeviceAuthValid/isValueDigestsValid etc is false should we stop the verification
-        // TODO check with Jeroen
         return Map.of(
                 "verificationData", verificationData,
                 "isIssuerAuthValid", isIssuerAuthValid,
@@ -635,7 +598,7 @@ public class VerificationContext {
                 var normalizedJwk = KeyFormattingHelper.normalizeEcPublicKeyForJwkThumbprint((ECPublicKey) publicKey);
                 var jwkBytes = normalizedJwk.getBytes();
                 var handoverInfoHash = CryptoHelper.sha256(jwkBytes);
-                builder.add(handoverInfoHash);
+                builder.add(handoverInfoHash); //todo check if this thumbprint calculated correctly, shoulr be also base64url added
 
                 return null;
             });
@@ -823,6 +786,9 @@ public class VerificationContext {
         var isCertificateChainValid = true;
         try {
             var leaf = CertificatesService.createCertificateFromDer(certDer);
+            if (!CryptoHelper.isSameKey(leaf, issuerLeaf)) {
+                throw new RuntimeException("Untrusted issuer");
+            }
             CertificatesService.certificateChainValidation(leaf, issuerIntermediate, issuerRoot);
         } catch (Exception e) {
             isCertificateChainValid = false;
@@ -885,9 +851,12 @@ public class VerificationContext {
         // validating actual data - compare computed hashed with hashes from credential
         var isValueDigestsValid = validateCredValuesHash(docIssuerSigned, pValue);
 
+        // Only parse the attestation once the card itself is trustworthy: a failed card can carry a
+        // crafted attestation certificate, and parsing it is the memory-exhaustion vector (finding #2).
+        boolean cardChecksPassed = isIssuerAuthValid && isCertificateChainValid && isDeviceAuthValid && isValueDigestsValid;
         var attestation = verificationData.get("attestation");
         AndroidAttestationResult attestationResult = null;
-        if (attestation != null) {
+        if (attestation != null && cardChecksPassed) {
             try {
                 attestationResult = AndroidAttestationService.checkAndroidAttest(attestation, deviceKeyJwk);
             } catch (Exception e) {
@@ -919,9 +888,9 @@ public class VerificationContext {
         if (iss == null || !iss.startsWith("did:jwk:")) {
             throw new RuntimeException("Unsupported issuer");
         }
-        ECKey issuerKey = parseDidJwk(iss);
+        ECKey issuerKey = CryptoHelper.parseDidJwk(iss);
 
-        if (!isSameKey(issuerKey, issuerLeaf)) {
+        if (!CryptoHelper.isSameKey(issuerKey, issuerLeaf)) {
             throw new RuntimeException("Untrusted SD-JWT issuer");
         }
 
@@ -992,12 +961,15 @@ public class VerificationContext {
         var sd = claims.getClaims().get("_sd");
         boolean isValueDigestsValid = disclosures.stream().allMatch(x -> ((ArrayList) sd).contains(x.digest()));
 
+        // Only parse the attestation once the card itself is trustworthy: a failed card can carry a
+        // crafted attestation certificate, and parsing it is the memory-exhaustion vector (finding #2).
+        boolean cardChecksPassed = isIssuerAuthValid && isCertificateChainValid && isDeviceAuthValid && isValueDigestsValid;
         var attestation = verificationData.stream()
                 .filter(item -> "attestation".equals(item.get("name")))
                 .findFirst()
                 .orElse(null);
         AndroidAttestationResult attestationResult = null;
-        if (attestation != null) {
+        if (attestation != null && cardChecksPassed) {
             attestationResult = AndroidAttestationService.checkAndroidAttest(attestation.get("value").toString(), deviceKeyJwk);
         }
 
